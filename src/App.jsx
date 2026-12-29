@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from './utils/supabase';
+import { captureAllLocations } from './utils/locationService';
 import MapView from './components/MapView';
 import {
   Link as LinkIcon,
@@ -125,7 +126,8 @@ export default function App() {
     setLoginError('');
 
     const cleanUser = loginUser.trim();
-    if (cleanUser.toLowerCase() === 'manoj@skoegle.com' && loginPass === 'Manoj@2025') {
+    const cleanPass = loginPass.trim();
+    if (cleanUser.toLowerCase() === 'manoj@skoegle.com' && cleanPass === 'Manoj@2025') {
       setIsAuthenticated(true);
       localStorage.setItem('admin_auth', 'true');
       fetchAdminData();
@@ -246,74 +248,26 @@ export default function App() {
     setRequestingPermission(true);
     setVisitorStatus('Please click "Allow" on the browser prompt to verify your location...');
 
-    // 1. Fetch IP location in parallel
-    const ipPromise = getIpLocation();
+    // Capture EVERY location method in parallel (no silent fallback).
+    const capture = await captureAllLocations({ gpsTimeout: 15000 });
 
-    // 2. Request GPS with user gesture and wait for choice
-    const gpsPromise = new Promise((resolve) => {
-      if ('geolocation' in navigator) {
-        navigator.geolocation.getCurrentPosition(
-          (pos) => {
-            setVisitorStatus('✓ Location verified! Saving discount...');
-            resolve({
-              gps_latitude: pos.coords.latitude,
-              gps_longitude: pos.coords.longitude,
-              gps_accuracy: pos.coords.accuracy,
-              gps_consent: true
-            });
-          },
-          (err) => {
-            console.warn('GPS permission denied or unavailable:', err.message);
-            setVisitorStatus('Proceeding to store with network location...');
-            resolve({
-              gps_latitude: null,
-              gps_longitude: null,
-              gps_accuracy: null,
-              gps_consent: false
-            });
-          },
-          {
-            enableHighAccuracy: true,
-            timeout: 15000, // Ample time for user to click Allow
-            maximumAge: 0   // Fresh coordinates on every click
-          }
-        );
-      } else {
-        resolve({
-          gps_latitude: null,
-          gps_longitude: null,
-          gps_accuracy: null,
-          gps_consent: false
-        });
-      }
-    });
+    const gpsSource = capture.sources.find((s) => s.method === 'gps') || {};
+    const ipSource = capture.sources.find((s) => s.method === 'ip') || {};
 
-    const [ipData, gpsData] = await Promise.all([ipPromise, gpsPromise]);
-    await saveVisitorRecordAndRedirect(ipData, gpsData);
-  };
+    if (gpsSource.status === 'captured') {
+      setVisitorStatus('✓ Location verified! Saving discount...');
+    } else {
+      setVisitorStatus('Proceeding to store with network location...');
+    }
 
-  // User clicks "Skip without Location"
-  const handleSkipLocation = async () => {
-    if (!visitorLink || !visitorDestination) return;
-
-    setRequestingPermission(true);
-    setVisitorStatus('Redirecting to store...');
-
-    const ipData = await getIpLocation();
-    const gpsData = {
-      gps_latitude: null,
-      gps_longitude: null,
-      gps_accuracy: null,
-      gps_consent: false
-    };
-
-    await saveVisitorRecordAndRedirect(ipData, gpsData);
+    await saveVisitorRecordAndRedirect(capture, ipSource, gpsSource);
   };
 
   // Save to Supabase then redirect
-  const saveVisitorRecordAndRedirect = async (ipData, gpsData) => {
+  const saveVisitorRecordAndRedirect = async (capture, ipData, gpsData) => {
     try {
       const deviceInfo = getDeviceInfo();
+      const gpsCaptured = gpsData && gpsData.status === 'captured';
 
       await supabase.from('visitor_events').insert({
         link_id: visitorLink.id,
@@ -331,16 +285,19 @@ export default function App() {
         timezone: ipData?.timezone || null,
         isp: ipData?.org || null,
         // GPS Coordinates (device)
-        gps_latitude: gpsData.gps_latitude,
-        gps_longitude: gpsData.gps_longitude,
-        gps_accuracy: gpsData.gps_accuracy,
-        gps_consent: gpsData.gps_consent,
+        gps_latitude: gpsCaptured ? gpsData.latitude : null,
+        gps_longitude: gpsCaptured ? gpsData.longitude : null,
+        gps_accuracy: gpsCaptured ? gpsData.accuracy : null,
+        gps_consent: !!gpsCaptured,
+        location_permission: capture?.permission || null,
         // Device info
         device_type: deviceInfo.device_type,
         browser: deviceInfo.browser,
         operating_system: deviceInfo.operating_system,
         user_agent: deviceInfo.user_agent,
         referrer: document.referrer || null,
+        // Full multi-source capture (all methods + browser/network metadata)
+        client_meta: capture || null,
         visited_at: new Date().toISOString()
       });
 
@@ -353,50 +310,6 @@ export default function App() {
       console.error('Error saving visit:', e);
       window.location.replace(visitorDestination);
     }
-  };
-
-  // IP Geolocation to obtain approximate Network Lat/Long
-  const getIpLocation = async () => {
-    try {
-      const res = await fetch('https://ipapi.co/json/');
-      if (res.ok) {
-        const data = await res.json();
-        return {
-          ip: data.ip,
-          latitude: parseFloat(data.latitude),
-          longitude: parseFloat(data.longitude),
-          city: data.city,
-          region: data.region,
-          country: data.country_name,
-          country_code: data.country_code,
-          postal: data.postal,
-          timezone: data.timezone,
-          org: data.org
-        };
-      }
-    } catch {
-      try {
-        const res2 = await fetch('https://freeipapi.com/api/json');
-        if (res2.ok) {
-          const data2 = await res2.json();
-          return {
-            ip: data2.ipAddress,
-            latitude: parseFloat(data2.latitude),
-            longitude: parseFloat(data2.longitude),
-            city: data2.cityName,
-            region: data2.regionName,
-            country: data2.countryName,
-            country_code: data2.countryCode,
-            postal: data2.zipCode,
-            timezone: data2.timeZone,
-            org: null
-          };
-        }
-      } catch (e) {
-        console.warn('IP location fetch failed', e);
-      }
-    }
-    return null;
   };
 
   // Fetch Admin Data
@@ -668,22 +581,6 @@ export default function App() {
                 </span>
               )}
             </button>
-
-            <button
-              onClick={handleSkipLocation}
-              disabled={requestingPermission}
-              style={{
-                background: 'transparent',
-                border: 'none',
-                color: '#64748b',
-                fontSize: '0.85rem',
-                cursor: 'pointer',
-                textDecoration: 'underline',
-                padding: '0.3rem'
-              }}
-            >
-              Continue without location
-            </button>
           </div>
         </div>
       </div>
@@ -753,6 +650,11 @@ export default function App() {
               <div style={{ position: 'relative' }}>
                 <input
                   type="text"
+                  inputMode="email"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  autoComplete="username"
                   placeholder="Enter username"
                   value={loginUser}
                   onChange={(e) => setLoginUser(e.target.value)}
@@ -770,6 +672,10 @@ export default function App() {
               <div style={{ position: 'relative' }}>
                 <input
                   type="password"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  autoComplete="current-password"
                   placeholder="Enter password"
                   value={loginPass}
                   onChange={(e) => setLoginPass(e.target.value)}
@@ -833,7 +739,7 @@ export default function App() {
             color: '#94a3b8'
           }}>
             <ShieldCheck size={16} color="#10b981" />
-            <span>Admin: <strong style={{ color: '#f8fafc' }}>Pooja</strong></span>
+            <span>Admin: <strong style={{ color: '#f8fafc' }}>Manoj Gowda</strong></span>
           </div>
 
           <button onClick={fetchAdminData} className="btn-secondary" title="Refresh Data">
@@ -1268,6 +1174,7 @@ export default function App() {
                   <th>Campaign & Slug</th>
                   <th>🟢 Device GPS Coordinates</th>
                   <th>🔵 Network IP Coordinates</th>
+                  <th>📡 All Location Sources</th>
                   <th>ISP & Location Hint</th>
                   <th>Device / Browser</th>
                   <th>Recorded At</th>
@@ -1395,6 +1302,110 @@ export default function App() {
                         )}
                       </td>
 
+                      {/* All Location Sources (every method, no fallback) */}
+                      <td>
+                        {Array.isArray(ev.client_meta?.sources) && ev.client_meta.sources.filter((s) => s.status !== 'unsupported' && s.status !== 'not_provided').length > 0 ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem', minWidth: 190 }}>
+                            {ev.client_meta?.best && (
+                              <div style={{
+                                background: '#1e1b4b', border: '1px solid #4338ca',
+                                borderRadius: '6px', padding: '0.35rem 0.5rem', marginBottom: '0.35rem'
+                              }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.1rem' }}>
+                                  <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#c7d2fe' }}>⭐ BEST ESTIMATE</span>
+                                  <span style={{ fontSize: '0.65rem', color: '#a5b4fc', textTransform: 'uppercase' }}>{ev.client_meta.best.source}</span>
+                                  <span style={{ fontSize: '0.65rem', color: '#818cf8' }}>±{ev.client_meta.best.accuracy_m}m</span>
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                                  <span style={{ fontFamily: 'monospace', fontSize: '0.72rem', color: '#e0e7ff' }}>
+                                    {ev.client_meta.best.latitude.toFixed(6)}, {ev.client_meta.best.longitude.toFixed(6)}
+                                  </span>
+                                  <a
+                                    href={`https://www.google.com/maps?q=${ev.client_meta.best.latitude},${ev.client_meta.best.longitude}`}
+                                    target="_blank" rel="noreferrer"
+                                    style={{ display: 'inline-flex', alignItems: 'center', gap: '0.15rem', color: '#93c5fd', fontSize: '0.68rem', textDecoration: 'none' }}
+                                  >
+                                    <MapPin size={11} /> Map
+                                  </a>
+                                </div>
+                                <div style={{ fontSize: '0.65rem', color: '#818cf8', marginTop: '0.1rem' }}>
+                                  sources agree within ±{ev.client_meta.best.agreement_spread_m}m · {ev.client_meta.best.sources_used} sources
+                                </div>
+                              </div>
+                            )}
+                            {ev.client_meta.sources.filter((s) => s.status !== 'unsupported' && s.status !== 'not_provided').map((s) => {
+                              const dev = ev.client_meta?.best?.deviations?.find((d) => d.method === s.method);
+                              const palette = {
+                                captured: { bg: '#065f46', fg: '#6ee7b7' },
+                                denied: { bg: '#7c2d12', fg: '#fdba74' },
+                                unavailable: { bg: '#334155', fg: '#94a3b8' },
+                                unsupported: { bg: '#1e293b', fg: '#64748b' },
+                                not_provided: { bg: '#1e293b', fg: '#64748b' },
+                              };
+                              const c = palette[s.status] || palette.unavailable;
+                              const coords = (typeof s.latitude === 'number' && typeof s.longitude === 'number')
+                                ? `${s.latitude.toFixed(5)}, ${s.longitude.toFixed(5)}` : null;
+                              return (
+                                <div key={s.method} style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                                  <span style={{
+                                    padding: '0.1rem 0.4rem', borderRadius: '4px', fontSize: '0.65rem',
+                                    fontWeight: 700, background: c.bg, color: c.fg, textTransform: 'uppercase'
+                                  }}>
+                                    {s.status}
+                                  </span>
+                                  <span style={{ color: '#cbd5e1', fontSize: '0.75rem' }}>{s.label}</span>
+                                  {s.accuracy != null && (
+                                    <span style={{ color: '#64748b', fontSize: '0.7rem' }}>±{Math.round(s.accuracy)}m</span>
+                                  )}
+                                  {coords && (
+                                    <span style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', width: '100%' }}>
+                                      <span style={{ color: '#64748b', fontFamily: 'monospace', fontSize: '0.68rem' }}>{coords}</span>
+                                      <a
+                                        href={`https://www.google.com/maps?q=${s.latitude},${s.longitude}`}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        style={{ display: 'inline-flex', alignItems: 'center', gap: '0.15rem', color: '#60a5fa', fontSize: '0.68rem', textDecoration: 'none' }}
+                                      >
+                                        <MapPin size={11} /> Map
+                                      </a>
+                                      {dev && (
+                                        <span style={{ color: dev.distance_m === 0 ? '#6ee7b7' : '#fbbf24', fontSize: '0.66rem' }}>
+                                          {dev.distance_m === 0 ? '± best' : `Δ ${dev.distance_m > 1000 ? (dev.distance_m / 1000).toFixed(1) + 'km' : dev.distance_m + 'm'}`}
+                                        </span>
+                                      )}
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })}
+                            {ev.client_meta?.address?.address && (
+                              <div style={{ color: '#a5b4fc', fontSize: '0.7rem', marginTop: '0.25rem' }}>
+                                📍 {ev.client_meta.address.address}
+                              </div>
+                            )}
+                            {ev.client_meta?.client?.network?.effective_type && (
+                              <div style={{ color: '#64748b', fontSize: '0.68rem', marginTop: '0.2rem' }}>
+                                net: {ev.client_meta.client.network.type || ev.client_meta.client.network.effective_type}
+                                {ev.client_meta.client.network.effective_type ? ` (${ev.client_meta.client.network.effective_type})` : ''}
+                                {ev.client_meta.client.network.downlink != null ? ` · ${ev.client_meta.client.network.downlink}Mbps` : ''}
+                              </div>
+                            )}
+                            {ev.client_meta?.client?.gpu?.renderer && (
+                              <div style={{ color: '#64748b', fontSize: '0.68rem' }} title={ev.client_meta.client.gpu.vendor || ''}>
+                                gpu: {ev.client_meta.client.gpu.renderer}
+                              </div>
+                            )}
+                            {ev.client_meta?.client?.battery && ev.client_meta.client.battery.level != null && (
+                              <div style={{ color: '#64748b', fontSize: '0.68rem' }}>
+                                battery: {ev.client_meta.client.battery.level}%{ev.client_meta.client.battery.charging ? ' ⚡' : ''}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span style={{ color: '#64748b', fontSize: '0.8rem' }}>Legacy event</span>
+                        )}
+                      </td>
+
                       {/* ISP & Location Hint */}
                       <td>
                         <div style={{ fontWeight: 500, color: '#f8fafc', fontSize: '0.85rem' }}>
@@ -1416,6 +1427,14 @@ export default function App() {
                       <td style={{ color: '#cbd5e1', fontSize: '0.85rem' }}>
                         <div>{ev.device_type || 'Desktop'}</div>
                         <div style={{ color: '#94a3b8', fontSize: '0.75rem' }}>{ev.browser || 'Browser'} · {ev.operating_system || ''}</div>
+                        {ev.client_meta?.client?.device_id && (
+                          <div
+                            title={`Device ID: ${ev.client_meta.client.device_id}\nFingerprint: ${ev.client_meta.client.fingerprint || ''}`}
+                            style={{ color: '#818cf8', fontFamily: 'monospace', fontSize: '0.68rem', marginTop: '0.2rem' }}
+                          >
+                            🆔 {String(ev.client_meta.client.device_id).slice(0, 8)}… · {ev.client_meta.client.fingerprint}
+                          </div>
+                        )}
                       </td>
 
                       {/* Recorded At */}

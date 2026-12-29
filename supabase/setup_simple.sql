@@ -42,8 +42,12 @@ CREATE TABLE IF NOT EXISTS public.visitor_events (
     operating_system TEXT,
     user_agent TEXT,
     referrer TEXT,
+    client_meta JSONB,
     visited_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- Ensure client_meta exists on pre-existing installs
+ALTER TABLE public.visitor_events ADD COLUMN IF NOT EXISTS client_meta JSONB;
 
 -- 3. Indexes for fast lookups
 CREATE INDEX IF NOT EXISTS idx_short_links_slug ON public.short_links(slug);
