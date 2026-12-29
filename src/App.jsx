@@ -114,6 +114,7 @@ export default function App() {
   const [visitorDestination, setVisitorDestination] = useState(null);
   const [requestingPermission, setRequestingPermission] = useState(false);
   const [visitorStatus, setVisitorStatus] = useState('');
+  const [autoPromptTriggered, setAutoPromptTriggered] = useState(false);
 
   // Automatically detect domain
   const domainUrl = window.location.origin;
@@ -124,7 +125,7 @@ export default function App() {
     setLoginError('');
 
     const cleanUser = loginUser.trim();
-    if (cleanUser.toLowerCase() === 'pooja' && loginPass === 'Manoj@2002') {
+    if (cleanUser.toLowerCase() === 'manoj@skoegle.com' && loginPass === 'Manoj@2025') {
       setIsAuthenticated(true);
       localStorage.setItem('admin_auth', 'true');
       fetchAdminData();
@@ -183,6 +184,20 @@ export default function App() {
       }
     }
   }, [isAuthenticated]);
+
+  // Instantly ask for location permission as soon as a visitor opens a link
+  useEffect(() => {
+    if (
+      visitorMode &&
+      visitorLink &&
+      visitorDestination &&
+      !autoPromptTriggered &&
+      !requestingPermission
+    ) {
+      setAutoPromptTriggered(true);
+      handleUserGrantPermission();
+    }
+  }, [visitorMode, visitorLink, visitorDestination, autoPromptTriggered, requestingPermission]);
 
   // Initialize Visitor Offer Screen (Waits for user interaction)
   const initVisitorScreen = async (slug) => {
